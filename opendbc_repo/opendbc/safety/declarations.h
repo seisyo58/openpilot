@@ -230,6 +230,9 @@ typedef safety_config (*safety_hook_init)(uint16_t param);
 typedef void (*rx_hook)(const CANPacket_t *msg);
 typedef bool (*tx_hook)(const CANPacket_t *msg);  // returns true if the message is allowed
 typedef bool (*fwd_hook)(int bus_num, int addr);      // returns true if the message should be blocked from forwarding
+// sunnypilot
+typedef bool (*controls_blocked_hook)(void);  // returns true while a hard interlock refuses all control, may latch faults in the state
+typedef bool (*fwd_packet_hook)(const CANPacket_t *msg);  // returns true if this exact frame should be blocked from forwarding, reads the state only
 
 typedef struct {
   safety_hook_init init;
@@ -240,6 +243,9 @@ typedef struct {
   compute_checksum_t compute_checksum;
   get_counter_t get_counter;
   get_quality_flag_valid_t get_quality_flag_valid;
+  // sunnypilot: optional, run on each copy like the hooks above
+  controls_blocked_hook controls_blocked;  // checked after every rx and before every tx
+  fwd_packet_hook fwd_packet_blocked;      // checked by safety_fwd_hook_packet after the fwd hook allows a frame
 } safety_hooks;
 
 bool safety_rx_hook(const CANPacket_t *msg);
@@ -271,6 +277,20 @@ typedef enum {
 } GmHardware;
 
 typedef enum {HONDA_NIDEC, HONDA_BOSCH} HondaHw;
+
+// sunnypilot: Nissan Leaf IC ProPILOT Parking (PPP) interlock, see modes/nissan.h
+// 12 bytes without padding, the copies are compared by byte
+typedef struct {
+  uint32_t ts;          // safety_ts of the last valid camera LKAS (0x169) frame
+  uint8_t counter;      // rolling counter of the last camera LKAS frame with a valid checksum
+  bool counter_seen;
+  bool seen;            // a valid frame arrived and no invalid one since
+  bool active;          // PPP steers
+  bool rearm;           // blocked until a cruise main OFF -> ON cycle
+  bool main_off_seen;
+  bool main_on;
+  bool cruise_on;
+} NissanPPPState;
 
 // for safety modes with curvature steering control
 typedef struct {
@@ -362,6 +382,8 @@ typedef struct {
   bool controls_allowed_lateral;
   bool heartbeat_engaged_mads;                 // MADS enabled, passed in heartbeat USB command
   uint32_t heartbeat_engaged_mads_mismatches;  // count of mismatches between heartbeat_engaged_mads and controls_allowed_lateral
+
+  NissanPPPState nissan_ppp;
 } SafetyState;
 
 typedef struct {
@@ -396,6 +418,7 @@ typedef struct {
   bool hyundai_canfd_lka_steer_msg_alt;
 
   bool nissan_alt_eps;
+  bool nissan_ppp_interlock;  // sunnypilot
 
   bool subaru_gen2;
   bool subaru_pg_reversed_driver_torque;
@@ -451,6 +474,7 @@ typedef struct {
 } safety_hook_config;
 
 int safety_fwd_hook(int bus_num, int addr);
+int safety_fwd_hook_packet(const CANPacket_t *msg);  // sunnypilot
 int set_safety_hooks(uint16_t mode, uint16_t param);
 
 extern const safety_hooks chrysler_cusw_hooks;

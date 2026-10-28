@@ -186,6 +186,24 @@ static bool rx_msg_safety_check(const CANPacket_t *msg,
   return valid;
 }
 
+// sunnypilot: a safety mode's optional hard interlock, e.g. Nissan ProPILOT Parking. It runs on the copy
+// being processed, after every rx and before every tx, so each copy updates its own interlock state once
+// per call. While it blocks, controls are exited and a pending MADS request is dropped.
+// Not in tick_copy: the tick compares the copies and must not call through a corrupted copy's hooks
+// (see TestSafetyRedundancy.test_state_mismatch), and every decision already runs it or its predicate.
+static bool safety_controls_blocked(void) {
+  bool blocked = false;
+  if (safety_setup.current_hooks->controls_blocked != NULL) {
+    blocked = safety_setup.current_hooks->controls_blocked();
+  }
+  if (blocked) {
+    exit_controls();
+    mads_exit_controls(MADS_DISENGAGE_REASON_STEERING_DISENGAGE);
+    safety.m_mads_state.controls_requested_lateral = false;
+  }
+  return blocked;
+}
+
 static bool rx_hook_copy(const CANPacket_t *msg) {
   bool valid = rx_msg_safety_check(msg, &safety_setup.current_safety_config, safety_setup.current_hooks);
   bool whitelisted = get_addr_check_index(msg, safety_setup.current_safety_config.rx_checks, safety_setup.current_safety_config.rx_checks_len) != -1;
@@ -209,6 +227,8 @@ static bool rx_hook_copy(const CANPacket_t *msg) {
     }
   }
 
+  (void)safety_controls_blocked();
+
   return valid;
 }
 
@@ -224,8 +244,10 @@ static bool tx_msg_safety_check(const CANPacket_t *msg, const CanMsg msg_list[],
 }
 
 static bool tx_hook_copy(CANPacket_t *msg) {
-  bool whitelisted = tx_msg_safety_check(msg, safety_setup.current_safety_config.tx_msgs, safety_setup.current_safety_config.tx_msgs_len);
-  if ((safety_setup.current_safety_mode == SAFETY_ALLOUTPUT) || (safety_setup.current_safety_mode == SAFETY_ELM327)) {
+  // sunnypilot: an interlock refuses every message before the safety mode's tx hook can update its limit state
+  const bool blocked = safety_controls_blocked();
+  bool whitelisted = !blocked && tx_msg_safety_check(msg, safety_setup.current_safety_config.tx_msgs, safety_setup.current_safety_config.tx_msgs_len);
+  if (!blocked && ((safety_setup.current_safety_mode == SAFETY_ALLOUTPUT) || (safety_setup.current_safety_mode == SAFETY_ELM327))) {
     whitelisted = true;
   }
 
@@ -270,6 +292,17 @@ static int fwd_hook_copy(int bus_num, int addr) {
   }
 
   return blocked ? -1 : destination_bus;
+}
+
+// sunnypilot: fwd_hook_copy, then the safety mode may also block on the frame's payload
+static int fwd_packet_copy(const CANPacket_t *msg) {
+  int destination_bus = fwd_hook_copy((int)msg->bus, (int)msg->addr);
+  if ((destination_bus != -1) && (safety_setup.current_hooks->fwd_packet_blocked != NULL)) {
+    if (safety_setup.current_hooks->fwd_packet_blocked(msg)) {
+      destination_bus = -1;
+    }
+  }
+  return destination_bus;
 }
 
 static void tick_copy(void) {
@@ -440,11 +473,26 @@ bool safety_tx_hook(CANPacket_t *msg) {
   return allowed;
 }
 
+// sunnypilot: the firmware forwards with safety_fwd_hook_packet, this stays for the tests and the address-only callers
+// cppcheck-suppress misra-c2012-8.7; called from libsafety test harness
 int safety_fwd_hook(int bus_num, int addr) {
   current_copy = &safety_b;
   int destination_bus_b = fwd_hook_copy(bus_num, addr);
   current_copy = &safety_a;
   int destination_bus = fwd_hook_copy(bus_num, addr);
+  (void)safety_redundancy_check(destination_bus == destination_bus_b);
+  return destination_bus;
+}
+
+// sunnypilot: forwarding with the frame, which the firmware forwards before safety_rx_hook sees it,
+// so a fwd_packet_blocked hook decides on this frame against the state left by the previous ones.
+// Unlike safety_fwd_hook, it samples the time, so a timeout is judged at this frame.
+int safety_fwd_hook_packet(const CANPacket_t *msg) {
+  safety_ts = microsecond_timer_get();
+  current_copy = &safety_b;
+  int destination_bus_b = fwd_packet_copy(msg);
+  current_copy = &safety_a;
+  int destination_bus = fwd_packet_copy(msg);
   (void)safety_redundancy_check(destination_bus == destination_bus_b);
   return destination_bus;
 }
