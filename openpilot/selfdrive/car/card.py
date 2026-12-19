@@ -25,6 +25,10 @@ from openpilot.selfdrive.car.helpers import convert_to_capnp
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
 
+# EXPERIMENT BUILD ONLY — Leaf UDS programming-session single-shot probe (10 85 → 0x75D).
+# Fires at most once in the boot diagnostic window; normal control start is always inhibited.
+from openpilot.selfdrive.car.experiments.leaf_uds_probe_wiring import ProbeWiring
+
 REPLAY = "REPLAY" in os.environ
 
 EventName = log.OnroadEvent.EventName
@@ -86,6 +90,13 @@ class Car:
     self.params = Params()
 
     self.can_callbacks = can_comm_callbacks(self.can_sock, self.pm.sock['sendcan'])
+
+    # EXPERIMENT BUILD ONLY — single-shot UDS programming-session probe. Sends ONLY
+    # through card's own sendcan (self.can_callbacks[1]); no separate TX process.
+    # Default is UNARMED (no reservation file) → it never sends unless an operator
+    # has armed it. See selfdrive/car/experiments/leaf_uds_programming_probe.py.
+    self.leaf_probe = ProbeWiring(self.can_callbacks[1], log_fn=self._leaf_probe_log)
+    self.leaf_probe_outcome: str = "not_attempted"
 
     is_release = False  # self.params.get_bool("IsReleaseBranch")
     is_release_sp = self.params.get_bool("IsReleaseSpBranch")
@@ -190,6 +201,10 @@ class Car:
     can_strs = messaging.drain_sock_raw(self.can_sock, wait_for_one=True)
     can_list = can_capnp_to_list(can_strs)
 
+    # EXPERIMENT BUILD ONLY — feed the probe's ADAS-signal continuity window.
+    # Read-only: this only records timing of bus-1 0x1C3/0x2B0; it sends nothing.
+    self.leaf_probe.observe_can(can_list)
+
     # Update carState from CAN
     CS, CS_SP = self.CI.update(can_list)
     CS_SP = convert_to_capnp(CS_SP)
@@ -274,17 +289,64 @@ class Car:
       self.params.put_bool("ControlsReady", True)
 
     if self.sm.all_alive(['carControl']):
-      # send car controls over can
-      now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
-      self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos)
-      self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
+      # EXPERIMENT BUILD ONLY — normal control (engage) start is always inhibited
+      # (controls_start_permission() is the single canonical source, always false,
+      # and the persistent inhibit can only confirm that). So no control actuator
+      # frame is ever emitted on this build: ACC/AEB/stock LKAS are unusable, as
+      # documented in SILENCE_PROBE_IMPL_REPORT §5. The engage path thus follows
+      # the canonical permission. (The probe's own 10 85 frame, when armed, goes
+      # out via its injected sendcan in the boot diagnostic window, not here.)
+      if self.leaf_probe.controls_start_permission():
+        # send car controls over can
+        now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
+        self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos)
+        self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC
+
+  def _leaf_probe_log(self, event: str, extra: dict) -> None:
+    cloudlog.warning(f"{event}: {extra}")
+
+  def leaf_probe_step(self, CS: car.CarState):
+    """EXPERIMENT BUILD ONLY — try the single-shot probe in the boot diagnostic window.
+
+    Called only while card is still in the boot diagnostic stage: before
+    ControlsReady is set (``not self.initialized_prev`` — ControlsReady is set in
+    controls_update on the first initialized step) and thus while the panda is
+    still in ELM327 (relay closed). After ControlsReady this method is not called,
+    and the probe's own ``controls_ready`` gate plus its lifetime latch make it
+    structurally unreachable from the normal control flow regardless.
+
+    Every gate input is taken ONLY from sources available in the diagnostic stage.
+    ``recorded_fw_identity`` is left empty (fail-close): the standard FW query does
+    not read 0x75D, so card has no 0x75D identity here. See the wiring module.
+    """
+    if self.leaf_probe.fired or self.initialized_prev:
+      return
+    panda_states = self.sm['pandaStates']
+    outcome = self.leaf_probe.maybe_fire(
+      car_fingerprint=self.CP.carFingerprint,
+      controls_ready=self.params.get_bool("ControlsReady"),
+      safety_models=[int(ps.safetyModel) for ps in panda_states],
+      controls_allowed_flags=[bool(ps.controlsAllowed) for ps in panda_states],
+      gear_in_park=CS.gearShifter == car.CarState.GearShifter.park,
+      speed_mps=float(CS.vEgo),
+      brake_held=bool(CS.brakePressed),
+      accel_released=not bool(CS.gasPressed),
+      acc_not_in_use=not bool(CS.cruiseState.enabled),
+      inputs_fresh=bool(CS.canValid),
+      recorded_fw_identity="",  # fail-close: 0x75D identity is not read at startup
+    )
+    self.leaf_probe_outcome = outcome.reason
 
   def step(self):
     CS, CS_SP, RD = self.state_update()
 
     self.state_publish(CS, CS_SP, RD)
+
+    # EXPERIMENT BUILD ONLY — probe attempt, confined to the boot diagnostic window.
+    if not self.CP.passive:
+      self.leaf_probe_step(CS)
 
     initialized = (not any(e.name == EventName.selfdriveInitializing for e in self.sm['onroadEvents']) and
                    self.sm.seen['onroadEvents'])

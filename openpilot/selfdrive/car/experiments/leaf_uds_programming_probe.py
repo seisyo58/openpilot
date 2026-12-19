@@ -96,6 +96,27 @@ DEFAULT_RESERVATION_EXPIRY_S = 60.0
 # inject an in-memory store and never touch disk).
 DEFAULT_RESERVATION_PATH = "/data/leaf-uds-programming-probe/reservation.json"
 
+# Default on-device persistent-inhibit path. Created when a reservation is armed
+# (leaf_session_probe_ready.md: 「起動前に永続抑止ファイルを作り」). It survives
+# process restarts and is NEVER removed by this code — only an operator removes
+# it, by hand, after confirming on-car recovery. On this experiment build engage
+# permission is already always false, so the inhibit can only CONFIRM denial; it
+# can never grant permission (see controls_start_permission).
+DEFAULT_INHIBIT_PATH = "/data/leaf-uds-programming-probe/inhibit.json"
+
+# --- ADAS signal time-window (0x1C3 / 0x2B0 continuity) -----------------------
+# The target ADAS frames live on bus 1 at 100 Hz (SILENCE_DESK_REPORT A.1).
+ADAS_SIGNAL_IDS = (0x1C3, 0x2B0)
+ADAS_SIGNAL_BUS = 1
+# PLACEHOLDER thresholds (lost source's exact numbers unknown — recorded as such
+# in the report). Basis: the plan required the two signals continuing at
+# 「事前20Hz以上」 → 50 ms period floor, and SILENCE_DESK_REPORT A.1 says a
+# silence/continuity detector threshold must sit ABOVE the 21-23 ms logging floor;
+# 50 ms clears both. The continuous-observation span 「約0.2秒」 is from
+# leaf_uds_session_probe_plan.md step 4.
+ADAS_SIGNAL_MAX_GAP_S = 0.05
+ADAS_SIGNAL_MIN_WINDOW_S = 0.2
+
 
 class ProbeFrame(NamedTuple):
   """A CAN frame to transmit. Deliberately the ONLY shape this module emits."""
@@ -113,13 +134,22 @@ def _build_probe_frame() -> ProbeFrame:
   return ProbeFrame(PROBE_REQUEST_ADDRESS, PROBE_FRAME_DATA, PROBE_TX_BUS)
 
 
-def controls_start_permission() -> bool:
+def controls_start_permission(inhibit_store: InhibitStore | None = None) -> bool:
   """Normal-control (engage) start permission on the experiment build.
 
   Always false (req. 4). Provided so the owning build can wire its engage gate
   to this and have the inhibition be a single, testable source of truth.
+
+  An optional persistent-inhibit store can only ever make the answer MORE
+  restrictive: ``base AND NOT inhibited``. Because the base is already false,
+  the result stays false. This is what keeps the persistent-inhibit mechanism
+  (leaf_session_probe_ready.md 「永続抑止」) CONSISTENT with this branch's
+  always-false rule — the inhibit never grants permission, only confirms denial.
   """
-  return EXPERIMENT_CONTROLS_START_PERMISSION
+  permitted = EXPERIMENT_CONTROLS_START_PERMISSION
+  if inhibit_store is not None and inhibit_store.is_inhibited():
+    permitted = False
+  return permitted
 
 
 # ----------------------------------------------------------------------------
@@ -216,6 +246,53 @@ def evaluate_gates(s: GateSnapshot) -> GateResult:
 
 
 # ----------------------------------------------------------------------------
+# ADAS signal time-window judge — replaces the external boolean for
+# ``target_adas_signals_present`` with a continuity check on 0x1C3 / 0x2B0.
+# ----------------------------------------------------------------------------
+
+class AdasSignalWindow:
+  """Judge ``target_adas_signals_present`` from observed CAN timing.
+
+  Both 0x1C3 and 0x2B0 on bus 1 must be CONTINUING: each seen within
+  ``max_gap_s`` of ``now`` AND with an established span of at least
+  ``min_window_s`` between its first and most-recent sighting. This replaces the
+  earlier design's plain boolean input (SILENCE_PROBE_IMPL_REPORT §3) with the
+  time-window logic the plan called for (「対象2信号が事前から継続」).
+
+  Thresholds are PLACEHOLDER values (see module constants); the lost source's
+  exact numbers are unconfirmed and are recorded as such in the report.
+  """
+
+  def __init__(self, max_gap_s: float = ADAS_SIGNAL_MAX_GAP_S,
+               min_window_s: float = ADAS_SIGNAL_MIN_WINDOW_S):
+    self._max_gap_s = max_gap_s
+    self._min_window_s = min_window_s
+    self._first_seen: dict[int, float] = {}
+    self._last_seen: dict[int, float] = {}
+
+  def observe(self, address: int, bus: int, now_monotonic: float) -> None:
+    """Record one observation of ``address`` on ``bus`` at ``now_monotonic``."""
+    if bus != ADAS_SIGNAL_BUS or address not in ADAS_SIGNAL_IDS:
+      return
+    if address not in self._first_seen:
+      self._first_seen[address] = now_monotonic
+    self._last_seen[address] = now_monotonic
+
+  def present(self, now_monotonic: float) -> bool:
+    """True iff both target signals are currently continuing (fail-close)."""
+    for address in ADAS_SIGNAL_IDS:
+      first = self._first_seen.get(address)
+      last = self._last_seen.get(address)
+      if first is None or last is None:
+        return False
+      if now_monotonic - last > self._max_gap_s:
+        return False
+      if last - first < self._min_window_s:
+        return False
+    return True
+
+
+# ----------------------------------------------------------------------------
 # Reservation — one-time, boot-scoped, expiring.
 # ----------------------------------------------------------------------------
 
@@ -302,21 +379,100 @@ class InMemoryReservationStore(ReservationStore):
     self._res = res
 
 
+# ----------------------------------------------------------------------------
+# Persistent inhibit — cross-restart record that recovery is unconfirmed.
+# ----------------------------------------------------------------------------
+
+@dataclass
+class InhibitRecord:
+  boot_id: str
+  created_monotonic: float
+  reason: str = "leaf-uds-programming-probe armed; on-car recovery unconfirmed"
+
+
+class InhibitStore:
+  """Abstract persistent-inhibit storage.
+
+  ``arm`` writes a durable record; ``is_inhibited`` reports whether one exists.
+  There is deliberately NO disarm method: once armed, only an operator removes
+  the record by hand after confirming on-car recovery (leaf_session_probe_ready.md
+  「復帰を再開する目的だけで抑止ファイルを削除しない」). The inhibit never grants
+  control permission — see controls_start_permission — so it stays consistent
+  with this branch's always-false engage rule while still surviving restarts.
+  """
+
+  def arm(self, record: InhibitRecord) -> None:
+    raise NotImplementedError
+
+  def load(self) -> InhibitRecord | None:
+    raise NotImplementedError
+
+  def is_inhibited(self) -> bool:
+    return self.load() is not None
+
+
+class FileInhibitStore(InhibitStore):
+  def __init__(self, path: str = DEFAULT_INHIBIT_PATH):
+    self.path = path
+
+  def load(self) -> InhibitRecord | None:
+    try:
+      with open(self.path) as f:
+        data = json.load(f)
+    except (OSError, ValueError):
+      return None
+    try:
+      return InhibitRecord(**data)
+    except TypeError:
+      return None
+
+  def arm(self, record: InhibitRecord) -> None:
+    # Do not overwrite an existing inhibit (keeps the earliest record).
+    if self.is_inhibited():
+      return
+    os.makedirs(os.path.dirname(self.path), exist_ok=True)
+    tmp = self.path + ".tmp"
+    with open(tmp, "w") as f:
+      json.dump(asdict(record), f)
+      f.flush()
+      os.fsync(f.fileno())
+    os.replace(tmp, self.path)
+
+
+class InMemoryInhibitStore(InhibitStore):
+  def __init__(self, record: InhibitRecord | None = None):
+    self._record = record
+
+  def load(self) -> InhibitRecord | None:
+    return self._record
+
+  def arm(self, record: InhibitRecord) -> None:
+    if self._record is None:
+      self._record = record
+
+
 def make_reservation(store: ReservationStore, target_fingerprint: str,
                      now_boot_id: str | None = None,
                      now_monotonic: float | None = None,
                      expiry_s: float = DEFAULT_RESERVATION_EXPIRY_S,
-                     recorded_fw_identity: str = TARGET_RECORDED_FW_IDENTITY) -> Reservation:
+                     recorded_fw_identity: str = TARGET_RECORDED_FW_IDENTITY,
+                     inhibit_store: InhibitStore | None = None) -> Reservation:
   """Operator action: arm the one-time reservation.
 
   Called only after the operator has confirmed, in the car, P / parking brake /
   footbrake held / power state (SILENCE_TEST1 Phase 0 trigger). Default state is
   UNARMED (no reservation); this is the only way a reservation comes to exist.
+
+  If an ``inhibit_store`` is given, the persistent inhibit is armed BEFORE the
+  reservation is saved (leaf_session_probe_ready.md 「起動前に永続抑止ファイルを
+  作り」), so a cross-restart record exists even if the probe never fires.
   """
   if now_boot_id is None:
     now_boot_id = read_boot_id()
   if now_monotonic is None:
     now_monotonic = time.monotonic()
+  if inhibit_store is not None:
+    inhibit_store.arm(InhibitRecord(boot_id=now_boot_id, created_monotonic=now_monotonic))
   res = Reservation(
     boot_id=now_boot_id,
     created_monotonic=now_monotonic,
