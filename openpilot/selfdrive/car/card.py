@@ -27,7 +27,7 @@ from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfac
 
 # EXPERIMENT BUILD ONLY — Leaf UDS programming-session single-shot probe (10 85 → 0x75D).
 # Fires at most once in the boot diagnostic window; normal control start is always inhibited.
-from openpilot.selfdrive.car.experiments.leaf_uds_probe_wiring import ProbeWiring
+from openpilot.selfdrive.car.experiments.leaf_uds_probe_wiring import ProbeWiring, safety_model_value
 
 REPLAY = "REPLAY" in os.environ
 
@@ -146,6 +146,16 @@ class Car:
       safety_config = structs.CarParams.SafetyConfig()
       safety_config.safetyModel = structs.CarParams.SafetyModel.noOutput
       self.CP.safetyConfigs = [safety_config]
+
+    # EXPERIMENT BUILD ONLY — read-only 0x75D identity read (22 F1 88) for the
+    # probe's recorded_fw_identity gate. Runs here, AFTER get_car has fixed CP (car
+    # recognition cannot depend on it) and BEFORE ControlsReady (pandad keeps the
+    # panda in ELM327, relay closed, until ControlsReady). Issued at most once and
+    # only when a firable reservation exists, the car is a target Leaf, ControlsReady
+    # is false and all pandas report ELM327; bounded (~1 s pandaStates wait + ~1 s
+    # query). Any failure leaves the identity "" (gate fails, no fire).
+    if CI is None and not REPLAY:
+      self.leaf_probe_identity_step()
 
     if self.CP.secOcRequired:
       # Copy user key if available
@@ -307,6 +317,41 @@ class Car:
   def _leaf_probe_log(self, event: str, extra: dict) -> None:
     cloudlog.warning(f"{event}: {extra}")
 
+  def _leaf_probe_read_panda_states(self, timeout_s: float = 1.0) -> tuple[list, list[bool]]:
+    """EXPERIMENT BUILD ONLY — bounded read of one pandaStates message.
+
+    Uses a throwaway SubMaster so card's own SubMaster state is untouched.
+    Returns ([], []) if none arrives in time (fail-closed: not diagnostic).
+    """
+    sm = messaging.SubMaster(['pandaStates'])
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+      sm.update(100)
+      if sm.updated['pandaStates']:
+        panda_states = sm['pandaStates']
+        return ([safety_model_value(ps.safetyModel) for ps in panda_states],
+                [bool(ps.controlsAllowed) for ps in panda_states])
+    return [], []
+
+  def leaf_probe_identity_step(self) -> None:
+    """EXPERIMENT BUILD ONLY — one bounded, read-only 0x75D 22 F1 88 identity read.
+
+    All gating lives in ProbeWiring.maybe_query_identity; never raises.
+    """
+    try:
+      self.leaf_probe.maybe_query_identity(
+        can_send=self.can_callbacks[1],
+        can_recv=self.can_callbacks[0],
+        car_fingerprint=self.CP.carFingerprint,
+        passive=self.CP.passive,
+        controls_ready_fn=lambda: self.params.get_bool("ControlsReady"),
+        panda_states_fn=self._leaf_probe_read_panda_states,
+      )
+    except Exception:
+      cloudlog.exception("leaf_uds_fw_identity_query: unexpected error (identity left empty)")
+    reason, identity = self.leaf_probe.identity_query_reason, self.leaf_probe.recorded_fw_identity
+    cloudlog.warning(f"leaf_uds_fw_identity_query: reason={reason} identity={identity!r}")
+
   def leaf_probe_step(self, CS: car.CarState):
     """EXPERIMENT BUILD ONLY — try the single-shot probe in the boot diagnostic window.
 
@@ -318,8 +363,9 @@ class Car:
     structurally unreachable from the normal control flow regardless.
 
     Every gate input is taken ONLY from sources available in the diagnostic stage.
-    ``recorded_fw_identity`` is left empty (fail-close): the standard FW query does
-    not read 0x75D, so card has no 0x75D identity here. See the wiring module.
+    ``recorded_fw_identity`` is the result of the one-shot 0x75D ``22 F1 88`` read
+    done at the end of __init__ (leaf_probe_identity_step); it is "" unless that
+    read succeeded (fail-close). See the wiring module.
     """
     if self.leaf_probe.fired or self.initialized_prev:
       return
@@ -327,7 +373,8 @@ class Car:
     outcome = self.leaf_probe.maybe_fire(
       car_fingerprint=self.CP.carFingerprint,
       controls_ready=self.params.get_bool("ControlsReady"),
-      safety_models=[int(ps.safetyModel) for ps in panda_states],
+      # capnp enums are not int()-convertible; use .raw (unconvertible -> -1, fail-closed)
+      safety_models=[safety_model_value(ps.safetyModel) for ps in panda_states],
       controls_allowed_flags=[bool(ps.controlsAllowed) for ps in panda_states],
       gear_in_park=CS.gearShifter == car.CarState.GearShifter.park,
       speed_mps=float(CS.vEgo),
@@ -335,7 +382,7 @@ class Car:
       accel_released=not bool(CS.gasPressed),
       acc_not_in_use=not bool(CS.cruiseState.enabled),
       inputs_fresh=bool(CS.canValid),
-      recorded_fw_identity="",  # fail-close: 0x75D identity is not read at startup
+      recorded_fw_identity=self.leaf_probe.recorded_fw_identity,  # "" unless 0x75D read succeeded
     )
     self.leaf_probe_outcome = outcome.reason
 

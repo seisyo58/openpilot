@@ -9,9 +9,22 @@ SILENCE_PROBE_WIRING_REPORT.md). These tests cover:
   - the persistent inhibit (cross-restart, consistent with always-false engage),
   - the card wiring: no send unless armed / in the diagnostic window / gates pass,
   - single-shot across a simulated multi-boot flow,
-  - engage start permission stays always false after wiring.
+  - engage start permission stays always false after wiring,
+  - the probe-specific 0x75D ``22 F1 88`` identity query (blocker B.3): ISO-TP
+    reassembly with realistic 0x77D frames, fail-closed parsing, diagnostic-stage
+    gating of the query, and the end-to-end identity -> gate -> single fire path.
 """
+import sys
+import time
 import unittest
+from pathlib import Path
+
+# opendbc lives in opendbc_repo/ (on device it is symlinked onto PYTHONPATH).
+try:
+  import opendbc.car.isotp_parallel_query  # noqa: F401
+except ImportError:
+  sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "opendbc_repo"))
+from opendbc.car.can_definitions import CanData
 
 from openpilot.selfdrive.car.experiments.leaf_uds_programming_probe import (
   ADAS_SIGNAL_MIN_WINDOW_S,
@@ -31,6 +44,15 @@ from openpilot.selfdrive.car.experiments.leaf_uds_probe_wiring import (
   ProbeWiring,
   panda_configured_ok,
   panda_safety_is_diagnostic,
+  safety_model_value,
+)
+from openpilot.selfdrive.car.experiments.leaf_uds_fw_identity import (
+  IDENTITY_REQUEST_ADDRESS,
+  IDENTITY_RESPONSE_ADDRESS,
+  IDENTITY_TOTAL_TIMEOUT_S,
+  _isotp_query,
+  parse_identity_response,
+  query_identity,
 )
 
 BOOT = "boot-wiring"
@@ -330,6 +352,456 @@ class TestWiringSingleShot(unittest.TestCase):
     self.assertTrue(w.maybe_fire(**good_inputs()).fired)
     # Still false after a successful fire (and with the inhibit now armed).
     self.assertFalse(w.controls_start_permission())
+
+
+# ----------------------------------------------------------------------------
+# 0x75D identity query (blocker B.3)
+# ----------------------------------------------------------------------------
+
+def h(x: str) -> bytes:
+  return bytes.fromhex(x.replace(" ", ""))
+
+
+# Expected TX frames of the identity query (opendbc ISO-TP: 0x00 TX padding,
+# flow control block size 0, STmin 10 ms).
+ID_REQ_SF = h("03 22 F1 88 00 00 00 00")
+ID_FC = h("30 00 0A 00 00 00 00 00")
+
+# Realistic 0x77D answers. "284E76WK2E" -> 62 F1 88 + 10 ASCII = 13 bytes:
+# first frame (6 data bytes) + one consecutive frame (7 data bytes, exactly full).
+MATCH_FF = h("10 0D 62 F1 88 32 38 34")
+MATCH_CF1 = h("21 45 37 36 57 4B 32 45")
+# A longer identity "284E76WK2E-X1" (16 bytes): FF + CF1 + CF2 with 0xCC padding.
+LONG_FF = h("10 10 62 F1 88 32 38 34")
+LONG_CF1 = h("21 45 37 36 57 4B 32 45")
+LONG_CF2 = h("22 2D 58 31 CC CC CC CC")
+# Same-length different identity "284E76WK2F".
+OTHER_CF1 = h("21 45 37 36 57 4B 32 46")
+# Negative responses, single frame, 0xCC padded.
+NRC_31_SF = h("03 7F 22 31 CC CC CC CC")  # requestOutOfRange
+NRC_78_SF = h("03 7F 22 78 CC CC CC CC")  # responsePending (must NOT extend the wait)
+# Wrong DID echo (F1 87) with otherwise realistic framing.
+WRONG_DID_FF = h("10 0D 62 F1 87 32 38 34")
+# Non-ASCII byte inside the identity body.
+NONASCII_CF1 = h("21 45 37 36 57 4B 32 CC")
+# Positive SF with no body.
+EMPTY_BODY_SF = h("03 62 F1 88 CC CC CC CC")
+# Two-byte positive SF (DID truncated).
+SHORT_SF = h("02 62 F1 CC CC CC CC CC")
+
+FAST = {"response_timeout_s": 0.05, "total_timeout_s": 0.3}
+
+
+def fast_query(can_send, can_recv, **_kw):
+  return _isotp_query(can_send, can_recv, **FAST)
+
+
+class FakeIsoTpBus:
+  """Card's can_send/can_recv backed by a scripted 0x75D ECU.
+
+  ``on_request``: frames the ECU emits after the ``22 F1 88`` single frame.
+  ``on_fc``: frames it emits after a flow-control frame.
+  Frames are given as bytes (sent from ``rx_addr`` on ``rx_bus``) or as
+  ``(addr, bytes, bus)`` tuples for off-address / off-bus noise.
+  Every transmitted frame — identity query AND probe — is recorded in ``sent``.
+  """
+
+  def __init__(self, on_request=(), on_fc=(), rx_addr=IDENTITY_RESPONSE_ADDRESS, rx_bus=0, stream=None):
+    self.on_request = list(on_request)
+    self.on_fc = list(on_fc)
+    self.rx_addr = rx_addr
+    self.rx_bus = rx_bus
+    self.stream = stream  # optional callable producing one frame per recv (pathological ECU)
+    self.sent: list[tuple[int, bytes, int]] = []
+    self.pending: list[CanData] = []
+
+  def _frame(self, f):
+    if isinstance(f, tuple):
+      return CanData(*f)
+    return CanData(self.rx_addr, f, self.rx_bus)
+
+  def can_send(self, msgs):
+    for m in msgs:
+      addr, dat, bus = m[0], bytes(m[1]), m[2]
+      self.sent.append((addr, dat, bus))
+      if addr == IDENTITY_REQUEST_ADDRESS and bus == 0 and dat[:4] == h("03 22 F1 88"):
+        self.pending += [self._frame(f) for f in self.on_request]
+      elif addr == IDENTITY_REQUEST_ADDRESS and bus == 0 and dat[0] == 0x30:
+        self.pending += [self._frame(f) for f in self.on_fc]
+
+  def can_recv(self, wait_for_one=False):
+    if self.stream is not None:
+      f = self.stream()
+      if f is not None:
+        self.pending.append(self._frame(f))
+    out = [list(self.pending)] if self.pending else []
+    self.pending = []
+    return out
+
+  def identity_frames(self):
+    return [f for f in self.sent if f[0] == IDENTITY_REQUEST_ADDRESS and f[1] != PROBE_FRAME_DATA]
+
+  def probe_frames(self):
+    return [f for f in self.sent if f == (PROBE_REQUEST_ADDRESS, PROBE_FRAME_DATA, PROBE_TX_BUS)]
+
+
+def match_bus():
+  return FakeIsoTpBus(on_request=[MATCH_FF], on_fc=[MATCH_CF1])
+
+
+class TestIdentityIsoTpParsing(unittest.TestCase):
+  """Real opendbc ISO-TP reassembly over a scripted bus + strict validation."""
+
+  def run_query(self, bus):
+    return query_identity(bus.can_send, bus.can_recv, query_fn=fast_query)
+
+  def test_first_plus_consecutive_frame_match(self):
+    bus = match_bus()
+    res = self.run_query(bus)
+    self.assertEqual(res.identity, "284E76WK2E")
+    self.assertEqual(res.identity, TARGET_RECORDED_FW_IDENTITY)
+    self.assertEqual(res.reason, "ok")
+    # Only the read request and one flow control, both to 0x75D on bus 0.
+    self.assertEqual(bus.sent, [(0x75D, ID_REQ_SF, 0), (0x75D, ID_FC, 0)])
+
+  def test_two_consecutive_frames_with_cc_padding_pass_through_as_is(self):
+    bus = FakeIsoTpBus(on_request=[LONG_FF], on_fc=[LONG_CF1, LONG_CF2])
+    res = self.run_query(bus)
+    self.assertEqual(res.identity, "284E76WK2E-X1")  # padding stripped by ISO-TP length
+    self.assertNotEqual(res.identity, TARGET_RECORDED_FW_IDENTITY)
+
+  def test_different_identity_passes_through(self):
+    res = self.run_query(FakeIsoTpBus(on_request=[MATCH_FF], on_fc=[OTHER_CF1]))
+    self.assertEqual(res, ("284E76WK2F", "ok"))
+
+  def test_negative_response_is_empty(self):
+    bus = FakeIsoTpBus(on_request=[NRC_31_SF])
+    res = self.run_query(bus)
+    self.assertEqual(res.identity, "")
+    self.assertEqual(res.reason, "negative_response:0x31")
+    self.assertEqual(bus.sent, [(0x75D, ID_REQ_SF, 0)])  # no FC for a single frame
+
+  def test_response_pending_is_negative_and_does_not_extend_wait(self):
+    t0 = time.monotonic()
+    res = self.run_query(FakeIsoTpBus(on_request=[NRC_78_SF]))
+    self.assertEqual(res.identity, "")
+    self.assertTrue(res.reason.startswith("negative_response"))
+    self.assertLess(time.monotonic() - t0, 0.25)
+
+  def test_wrong_did_is_empty(self):
+    res = self.run_query(FakeIsoTpBus(on_request=[WRONG_DID_FF], on_fc=[MATCH_CF1]))
+    self.assertEqual(res, ("", "wrong_did"))
+
+  def test_non_ascii_is_empty(self):
+    res = self.run_query(FakeIsoTpBus(on_request=[MATCH_FF], on_fc=[NONASCII_CF1]))
+    self.assertEqual(res, ("", "non_ascii"))
+
+  def test_empty_body_and_short_are_empty(self):
+    self.assertEqual(self.run_query(FakeIsoTpBus(on_request=[EMPTY_BODY_SF])), ("", "short_response"))
+    self.assertEqual(self.run_query(FakeIsoTpBus(on_request=[SHORT_SF])), ("", "short_response"))
+
+  def test_no_answer_is_empty(self):
+    bus = FakeIsoTpBus()
+    res = self.run_query(bus)
+    self.assertEqual(res, ("", "no_answer"))
+    self.assertEqual(bus.sent, [(0x75D, ID_REQ_SF, 0)])
+
+  def test_missing_consecutive_frame_times_out_empty(self):
+    res = self.run_query(FakeIsoTpBus(on_request=[MATCH_FF], on_fc=[]))
+    self.assertEqual(res, ("", "no_answer"))
+
+  def test_bad_consecutive_index_is_empty(self):
+    res = self.run_query(FakeIsoTpBus(on_request=[MATCH_FF], on_fc=[h("22 45 37 36 57 4B 32 45")]))
+    self.assertEqual(res.identity, "")
+
+  def test_malformed_first_frame_is_empty(self):
+    # FF announcing 5 bytes (must be >= 8) — invalid ISO-TP.
+    res = self.run_query(FakeIsoTpBus(on_request=[h("10 05 62 F1 88 32 38 34")], on_fc=[MATCH_CF1]))
+    self.assertEqual(res.identity, "")
+
+  def test_answer_on_wrong_bus_is_ignored(self):
+    bus = FakeIsoTpBus(on_request=[MATCH_FF], on_fc=[MATCH_CF1], rx_bus=1)
+    self.assertEqual(self.run_query(bus), ("", "no_answer"))
+    self.assertEqual(bus.sent, [(0x75D, ID_REQ_SF, 0)])  # never saw a FF -> no FC
+
+  def test_answer_on_wrong_address_is_ignored(self):
+    for addr in (0x765, 0x77E, 0x727):
+      bus = FakeIsoTpBus(on_request=[MATCH_FF], on_fc=[MATCH_CF1], rx_addr=addr)
+      self.assertEqual(self.run_query(bus), ("", "no_answer"), hex(addr))
+
+  def test_noise_on_other_ids_does_not_disturb_match(self):
+    noise = [(0x77D, MATCH_FF, 1), (0x727, h("03 7F 22 11 00 00 00 00"), 0), (0x1C3, h("00" * 8), 1)]
+    bus = FakeIsoTpBus(on_request=noise + [MATCH_FF], on_fc=[MATCH_CF1])
+    self.assertEqual(self.run_query(bus).identity, "284E76WK2E")
+
+  def test_query_error_is_empty(self):
+    def boom(*_a, **_k):
+      raise RuntimeError("socket gone")
+    self.assertEqual(query_identity(None, None, query_fn=boom), ("", "query_error:RuntimeError"))
+
+  def test_default_bounds_cap_endless_responder(self):
+    # Pathological ECU: FF announcing 4095 bytes, then valid CFs forever. Each CF
+    # extends the per-response timeout, so only the hard total timeout ends it.
+    idx = [0]
+
+    def stream():
+      if idx[0] == 0:
+        return None
+      f = bytes([0x20 | (idx[0] & 0xF)]) + b"A" * 7
+      idx[0] += 1
+      time.sleep(0.005)
+      return f
+
+    bus = FakeIsoTpBus(on_request=[h("1F FF 62 F1 88 41 41 41")], stream=stream)
+    orig_send = bus.can_send
+
+    def send(msgs):
+      orig_send(msgs)
+      if any(bytes(m[1])[0] == 0x30 for m in msgs):
+        idx[0] = 1
+    bus.can_send = send
+    t0 = time.monotonic()
+    res = query_identity(bus.can_send, bus.can_recv)  # production bounds
+    elapsed = time.monotonic() - t0
+    self.assertEqual(res.identity, "")
+    self.assertLess(elapsed, IDENTITY_TOTAL_TIMEOUT_S + 0.5)
+
+  def test_default_bounds_no_answer(self):
+    bus = FakeIsoTpBus()
+    t0 = time.monotonic()
+    self.assertEqual(query_identity(bus.can_send, bus.can_recv), ("", "no_answer"))
+    self.assertLess(time.monotonic() - t0, IDENTITY_TOTAL_TIMEOUT_S + 0.5)
+
+  def test_parse_identity_response_direct(self):
+    self.assertEqual(parse_identity_response(h("62 F1 88") + b"284E76WK2E"), ("284E76WK2E", "ok"))
+    self.assertEqual(parse_identity_response(None).identity, "")
+    self.assertEqual(parse_identity_response(b"").identity, "")
+    self.assertEqual(parse_identity_response(h("7F 22")).identity, "")
+    self.assertEqual(parse_identity_response(h("62 F1 88") + b"A" * 33), ("", "too_long"))
+    self.assertEqual(parse_identity_response(h("50 85 00 32")), ("", "unexpected_service"))
+    self.assertEqual(parse_identity_response(h("62 F1 88 00 32")), ("", "non_ascii"))
+
+
+class TestSafetyModelValue(unittest.TestCase):
+  def test_int_and_garbage(self):
+    self.assertEqual(safety_model_value(3), 3)
+    self.assertEqual(safety_model_value("elm327"), -1)
+    self.assertEqual(safety_model_value(None), -1)
+
+  def test_real_capnp_enum(self):
+    # Regression: int(capnp enum) raises TypeError; the wiring must use .raw.
+    try:
+      from openpilot.cereal import log
+    except Exception as e:  # pragma: no cover
+      self.skipTest(f"cereal unavailable: {e}")
+    m = log.Event.new_message()
+    m.init('pandaStates', 2)
+    m.pandaStates[0].safetyModel = 'elm327'
+    m.pandaStates[1].safetyModel = 'nissan'
+    with log.Event.from_bytes(m.to_bytes()) as r:
+      models = [ps.safetyModel for ps in r.pandaStates]
+      with self.assertRaises(TypeError):
+        int(models[0])
+      self.assertEqual([safety_model_value(x) for x in models], [ELM327_SAFETY_MODEL, NISSAN])
+      self.assertFalse(panda_safety_is_diagnostic(models))
+      self.assertTrue(panda_safety_is_diagnostic(models[:1]))
+
+
+def query_kwargs(bus, **overrides):
+  base = {
+    "can_send": bus.can_send,
+    "can_recv": bus.can_recv,
+    "car_fingerprint": "NISSAN_LEAF",
+    "passive": False,
+    "controls_ready_fn": lambda: False,
+    "panda_states_fn": lambda: ([ELM327_SAFETY_MODEL], [False]),
+    "query_fn": fast_query,
+  }
+  base.update(overrides)
+  return base
+
+
+def armed_wiring_on_bus(clock, bus, **kw):
+  """Armed wiring whose probe sender transmits on the SAME fake bus (like card)."""
+  return armed_wiring(clock, bus.can_send, **kw)
+
+
+class TestIdentityQueryGating(unittest.TestCase):
+  """The 22 F1 88 query is issued only in the diagnostic stage, only when armed."""
+
+  def assert_no_query(self, w, bus, reason):
+    self.assertEqual(w.recorded_fw_identity, "")
+    self.assertEqual(w.identity_query_reason, "skipped:" + reason)
+    self.assertEqual(bus.sent, [])
+
+  def test_queries_when_all_conditions_met(self):
+    clock, bus = FakeClock(), match_bus()
+    w, _ = armed_wiring_on_bus(clock, bus)
+    self.assertEqual(w.maybe_query_identity(**query_kwargs(bus)), "284E76WK2E")
+    self.assertEqual(bus.identity_frames(), [(0x75D, ID_REQ_SF, 0), (0x75D, ID_FC, 0)])
+
+  def test_unarmed_sends_nothing_and_skips_panda_read(self):
+    clock, bus = FakeClock(), match_bus()
+    w = ProbeWiring(bus.can_send, reservation_store=InMemoryReservationStore(),
+                    inhibit_store=InMemoryInhibitStore(), boot_id_fn=lambda: BOOT, monotonic_fn=clock)
+    called = []
+    w.maybe_query_identity(**query_kwargs(bus, panda_states_fn=lambda: called.append(1) or ([3], [False])))
+    self.assert_no_query(w, bus, "unarmed")
+    self.assertEqual(called, [])
+
+  def test_expired_or_consumed_reservation_sends_nothing(self):
+    clock, bus = FakeClock(), match_bus()
+    w, _ = armed_wiring_on_bus(clock, bus, created=clock.t - 61.0)
+    w.maybe_query_identity(**query_kwargs(bus))
+    self.assert_no_query(w, bus, "unarmed")
+
+    clock, bus = FakeClock(), match_bus()
+    w, store = armed_wiring_on_bus(clock, bus)
+    store.consume(store.load())
+    w.maybe_query_identity(**query_kwargs(bus))
+    self.assert_no_query(w, bus, "unarmed")
+
+  def test_not_after_controls_ready(self):
+    clock, bus = FakeClock(), match_bus()
+    w, _ = armed_wiring_on_bus(clock, bus)
+    w.maybe_query_identity(**query_kwargs(bus, controls_ready_fn=lambda: True))
+    self.assert_no_query(w, bus, "controls_ready")
+
+  def test_controls_ready_recheck_just_before_tx(self):
+    clock, bus = FakeClock(), match_bus()
+    w, _ = armed_wiring_on_bus(clock, bus)
+    answers = iter([False, True])
+    w.maybe_query_identity(**query_kwargs(bus, controls_ready_fn=lambda: next(answers)))
+    self.assert_no_query(w, bus, "controls_ready")
+
+  def test_not_when_safety_mode_not_elm327(self):
+    for models in ([NISSAN], [ELM327_SAFETY_MODEL, NISSAN], [], [0]):
+      clock, bus = FakeClock(), match_bus()
+      w, _ = armed_wiring_on_bus(clock, bus)
+      w.maybe_query_identity(**query_kwargs(bus, panda_states_fn=lambda m=models: (m, [False] * len(m))))
+      self.assert_no_query(w, bus, "not_diagnostic_safety")
+
+  def test_not_when_controls_allowed(self):
+    clock, bus = FakeClock(), match_bus()
+    w, _ = armed_wiring_on_bus(clock, bus)
+    w.maybe_query_identity(**query_kwargs(bus, panda_states_fn=lambda: ([ELM327_SAFETY_MODEL], [True])))
+    self.assert_no_query(w, bus, "controls_allowed")
+
+  def test_not_for_other_car_or_passive(self):
+    clock, bus = FakeClock(), match_bus()
+    w, _ = armed_wiring_on_bus(clock, bus)
+    w.maybe_query_identity(**query_kwargs(bus, car_fingerprint="NISSAN_ROGUE"))
+    self.assert_no_query(w, bus, "not_target_car")
+
+    clock, bus = FakeClock(), match_bus()
+    w, _ = armed_wiring_on_bus(clock, bus)
+    w.maybe_query_identity(**query_kwargs(bus, passive=True))
+    self.assert_no_query(w, bus, "passive")
+
+  def test_panda_read_error_fails_closed(self):
+    clock, bus = FakeClock(), match_bus()
+    w, _ = armed_wiring_on_bus(clock, bus)
+
+    def boom():
+      raise RuntimeError("no pandaStates")
+    w.maybe_query_identity(**query_kwargs(bus, panda_states_fn=boom))
+    self.assert_no_query(w, bus, "error:RuntimeError")
+
+  def test_query_attempted_at_most_once_per_process(self):
+    clock, bus = FakeClock(), FakeIsoTpBus()  # ECU silent
+    w, _ = armed_wiring_on_bus(clock, bus)
+    self.assertEqual(w.maybe_query_identity(**query_kwargs(bus)), "")
+    bus.on_request, bus.on_fc = [MATCH_FF], [MATCH_CF1]
+    self.assertEqual(w.maybe_query_identity(**query_kwargs(bus)), "")
+    self.assertEqual(bus.identity_frames(), [(0x75D, ID_REQ_SF, 0)])
+
+
+class TestIdentityToFire(unittest.TestCase):
+  """End to end: identity query result -> recorded_fw_identity gate -> fire."""
+
+  def run_flow(self, bus, fire_calls=5):
+    clock = FakeClock()
+    w, store = armed_wiring_on_bus(clock, bus)
+    w.maybe_query_identity(**query_kwargs(bus))
+    feed_continuous_signals(w, clock)
+    outcomes = [w.maybe_fire(**good_inputs(recorded_fw_identity=w.recorded_fw_identity))
+                for _ in range(fire_calls)]
+    return w, store, outcomes
+
+  def test_identity_match_enables_fire_exactly_once(self):
+    bus = match_bus()
+    w, store, outcomes = self.run_flow(bus)
+    self.assertEqual(w.recorded_fw_identity, TARGET_RECORDED_FW_IDENTITY)
+    self.assertEqual(outcomes[0].reason, "fired")
+    self.assertTrue(all(o.reason == "already_fired" for o in outcomes[1:]))
+    self.assertEqual(len(bus.probe_frames()), 1)
+    # Everything that ever went on the wire: identity SF + FC, then the frozen probe frame.
+    self.assertEqual(bus.sent, [(0x75D, ID_REQ_SF, 0), (0x75D, ID_FC, 0),
+                                (PROBE_REQUEST_ADDRESS, PROBE_FRAME_DATA, PROBE_TX_BUS)])
+    self.assertTrue(store.load().consumed)
+
+  def assert_no_fire(self, bus, expected_identity):
+    w, store, outcomes = self.run_flow(bus)
+    self.assertEqual(w.recorded_fw_identity, expected_identity)
+    self.assertTrue(all(o.reason == "gate:recorded_fw_identity" for o in outcomes), outcomes)
+    self.assertEqual(bus.probe_frames(), [])
+    self.assertFalse(store.load().consumed)
+
+  def test_mismatch_identity_no_fire(self):
+    self.assert_no_fire(FakeIsoTpBus(on_request=[MATCH_FF], on_fc=[OTHER_CF1]), "284E76WK2F")
+    self.assert_no_fire(FakeIsoTpBus(on_request=[LONG_FF], on_fc=[LONG_CF1, LONG_CF2]), "284E76WK2E-X1")
+
+  def test_timeout_no_answer_no_fire(self):
+    self.assert_no_fire(FakeIsoTpBus(), "")
+    self.assert_no_fire(FakeIsoTpBus(on_request=[MATCH_FF], on_fc=[]), "")
+
+  def test_negative_response_no_fire(self):
+    self.assert_no_fire(FakeIsoTpBus(on_request=[NRC_31_SF]), "")
+    self.assert_no_fire(FakeIsoTpBus(on_request=[NRC_78_SF]), "")
+
+  def test_wrong_did_and_parse_failures_no_fire(self):
+    self.assert_no_fire(FakeIsoTpBus(on_request=[WRONG_DID_FF], on_fc=[MATCH_CF1]), "")
+    self.assert_no_fire(FakeIsoTpBus(on_request=[MATCH_FF], on_fc=[NONASCII_CF1]), "")
+    self.assert_no_fire(FakeIsoTpBus(on_request=[SHORT_SF]), "")
+    self.assert_no_fire(FakeIsoTpBus(on_request=[h("10 05 62 F1 88 32 38 34")], on_fc=[MATCH_CF1]), "")
+
+  def test_unexpected_bus_or_address_no_fire(self):
+    self.assert_no_fire(FakeIsoTpBus(on_request=[MATCH_FF], on_fc=[MATCH_CF1], rx_bus=1), "")
+    self.assert_no_fire(FakeIsoTpBus(on_request=[MATCH_FF], on_fc=[MATCH_CF1], rx_addr=0x765), "")
+
+  def test_match_but_after_controls_ready_never_queries_nor_fires(self):
+    clock, bus = FakeClock(), match_bus()
+    w, _ = armed_wiring_on_bus(clock, bus)
+    w.maybe_query_identity(**query_kwargs(bus, controls_ready_fn=lambda: True))
+    feed_continuous_signals(w, clock)
+    out = w.maybe_fire(**good_inputs(recorded_fw_identity=w.recorded_fw_identity, controls_ready=True))
+    self.assertFalse(out.fired)
+    self.assertEqual(bus.sent, [])
+
+  def test_controls_start_permission_still_false_after_identity_match(self):
+    bus = match_bus()
+    w, _, _ = self.run_flow(bus)
+    self.assertFalse(w.controls_start_permission())
+
+
+class TestCardWiringSource(unittest.TestCase):
+  """card.py cannot be imported here (heavy runtime); pin the wiring textually."""
+
+  def setUp(self):
+    self.src = (Path(__file__).resolve().parents[1] / "card.py").read_text()
+
+  def test_identity_passed_from_query_not_blank(self):
+    self.assertIn("recorded_fw_identity=self.leaf_probe.recorded_fw_identity", self.src)
+    self.assertNotIn('recorded_fw_identity=""', self.src)
+
+  def test_no_int_on_capnp_safety_model(self):
+    self.assertNotIn("int(ps.safetyModel)", self.src)
+
+  def test_identity_query_hooked_once_in_init_only(self):
+    self.assertEqual(self.src.count("self.leaf_probe_identity_step()"), 1)
+    init_body = self.src.split("def __init__", 1)[1].split("\n  def ", 1)[0]
+    self.assertIn("self.leaf_probe_identity_step()", init_body)
+    self.assertIn("if CI is None and not REPLAY:", init_body)
 
 
 if __name__ == "__main__":
