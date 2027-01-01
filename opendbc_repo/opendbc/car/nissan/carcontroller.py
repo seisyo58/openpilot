@@ -24,14 +24,31 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
     self.packer = CANPacker(dbc_names[Bus.pt])
 
+  def create_neutral_msgs(self, CS):
+    """No control, only stock content: the host may be blocked while the Panda still blocks the stock
+    messages, e.g. after a CAN dropout on the host only, and the EPS latches a fault without LKAS.
+    If the Panda is blocked too, it refuses these and forwards the stock messages itself."""
+    can_sends = []
+    if self.frame % 2 == 0:
+      self.reset()  # no button press of ours, now or once unblocked
+      can_sends.extend(IntelligentCruiseButtonManagementInterface.update_icbm(self, CS, structs.CarControlSP(), self.packer, self.frame,
+                                                                             self.last_button_frame, False))
+    can_sends.append(nissancan.create_steering_control(self.packer, self.apply_angle_last, self.frame, False, 0))
+    if self.frame % 2 == 0:
+      can_sends.append(nissancan.create_lkas_hud_msg(self.packer, CS.lkas_hud_msg, False, False, False, False, False))
+    if self.frame % 50 == 0:
+      can_sends.append(nissancan.create_lkas_hud_info_msg(self.packer, CS.lkas_hud_info_msg, 0))
+    return can_sends
+
   def update(self, CC, CC_SP, CS, now_nanos):
     # Firmware passes stock PPP frames through while host output is suppressed.
     # Keep suppressing cancellation/HUD/steering until an explicit cruise-main cycle.
     if CS.parking is not None and CS.parking.blocked:
       self.apply_angle_last = CS.out.steeringAngleDeg
       self.angle_filter.x = CS.out.steeringAngleDeg
+      can_sends = [] if CS.parking.active else self.create_neutral_msgs(CS)
       self.frame += 1
-      return structs.CarControl.Actuators(), []
+      return structs.CarControl.Actuators(), can_sends
 
     actuators = CC.actuators
     hud_control = CC.hudControl

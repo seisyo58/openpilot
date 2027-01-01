@@ -22,6 +22,7 @@
 
 // sunnypilot: Leaf IC ProPILOT Parking (PPP) interlock, experimental.
 // While PPP steers, the camera's LKAS (0x169) is forwarded to the car and the host may not control.
+// It is also forwarded whenever the host is blocked: the EPS latches a fault if nobody sends LKAS.
 // After PPP, after a timeout and after an invalid camera LKAS frame, the host stays blocked until a
 // cruise main OFF -> ON cycle. The state is in safety.nissan_ppp, so each copy updates it once per frame.
 #define NISSAN_PPP_TIMEOUT_US 100000U  // camera LKAS is 100Hz
@@ -109,14 +110,12 @@ static void nissan_ppp_rx(const CANPacket_t *msg) {
   }
 }
 
-// the PPP TX messages opt out of static blocking: the camera's LKAS is forwarded while PPP steers,
-// and the stock HUD and the driver's buttons while the host is blocked
+// the PPP TX messages opt out of static blocking: the camera's LKAS, the stock HUD and the driver's
+// buttons are forwarded while the host is blocked, so exactly one of the host and the camera sends them
 static bool nissan_fwd_hook(int bus_num, int addr) {
   bool block = false;
   if (safety_setup.nissan_ppp_interlock) {
-    if ((bus_num == 2) && (addr == 0x169)) {
-      block = !(nissan_ppp_fresh() && safety.nissan_ppp.active);
-    } else if (((bus_num == 2) && ((addr == 0x2B1) || (addr == 0x4CC))) || ((bus_num == 0) && (addr == 0x239))) {
+    if (((bus_num == 2) && ((addr == 0x169) || (addr == 0x2B1) || (addr == 0x4CC))) || ((bus_num == 0) && (addr == 0x239))) {
       block = !nissan_ppp_blocking();
     } else {
     }
@@ -124,15 +123,16 @@ static bool nissan_fwd_hook(int bus_num, int addr) {
   return block;
 }
 
-// never forward a corrupt, repeated or PPP-inactive camera LKAS frame on the previous frame's state:
+// never forward a corrupt or repeated camera LKAS frame, or a PPP frame on the previous frame's state:
 // the firmware forwards a frame before safety_rx_hook processes it
 static bool nissan_ppp_fwd_packet_blocked(const CANPacket_t *msg) {
   bool block = false;
   if (safety_setup.nissan_ppp_interlock && msg_matches(msg, 0x169U, 2U)) {
     block = true;
-    if (nissan_ppp_checksum_valid(msg) && GET_BIT(msg, 53U)) {
+    if (nissan_ppp_checksum_valid(msg) && safety.nissan_ppp.counter_seen) {
       const uint8_t delta = nissan_ppp_counter_delta(msg);
-      block = (delta < 1U) || (delta > 3U);
+      const bool ppp_unexpected = GET_BIT(msg, 53U) && !(nissan_ppp_fresh() && safety.nissan_ppp.active);
+      block = (delta < 1U) || (delta > 3U) || ppp_unexpected;
     }
   }
   return block;

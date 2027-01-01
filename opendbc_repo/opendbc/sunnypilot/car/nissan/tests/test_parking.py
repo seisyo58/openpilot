@@ -1,6 +1,6 @@
 import unittest
 
-from opendbc.can import CANPacker
+from opendbc.can import CANPacker, CANParser
 from opendbc.car import structs
 from opendbc.car.nissan.interface import CarInterface
 from opendbc.car.nissan.values import CAR
@@ -107,8 +107,47 @@ class TestParking(unittest.TestCase):
       _, state_sp = ci.update([(self.t, [self.frame(active)])])
       self.assertTrue(state_sp.nissanParkingBlocked)
       actuators, sends = ci.apply(cc, cc_sp, self.t)
-      self.assertEqual(sends, [])
       self.assertEqual(actuators.steeringAngleDeg, 0)
+      if active:
+        self.assertEqual(sends, [])  # the Panda forwards the camera's LKAS
+      else:
+        self.assertIn(0x169, [addr for addr, _, _ in sends])
+
+  def test_neutral_lkas_while_blocked(self):
+    # the host alone may lose CAN, then the Panda still blocks the camera's LKAS and the EPS needs ours
+    cp = CarInterface.get_non_essential_params(CAR.NISSAN_LEAF_IC)
+    sp = CarInterface.get_non_essential_params_sp(cp, CAR.NISSAN_LEAF_IC)
+    ci = CarInterface(cp, sp)
+    cc = structs.CarControl(enabled=True, latActive=True, longActive=True)
+    cc.cruiseControl.cancel = True
+    cc.actuators.steeringAngleDeg = 100
+    cc_sp = structs.CarControlSP()
+    cc_sp.intelligentCruiseButtonManagement.sendButton = structs.IntelligentCruiseButtonManagement.SendButtonState.increase
+    throttle = self.packer.make_can_msg("CRUISE_THROTTLE", 0, {"CRUISE_AVAILABLE": 1, "NO_BUTTON_PRESSED": 1})
+    cruise = self.packer.make_can_msg("CRUISE_STATE", 2, {"CRUISE_ENABLED": True})
+
+    def step(frames):
+      self.t += 10_000_000
+      _, state_sp = ci.update([(self.t, frames)])
+      return state_sp, ci.apply(cc.as_reader(), cc_sp, self.t)[1]
+
+    step([self.frame(False), throttle, cruise])
+    for _ in range(11):
+      step([])
+    for _ in range(100):
+      state_sp, sends = step([self.frame(False), throttle, cruise])
+      self.assertTrue(state_sp.nissanParkingBlocked)
+      self.assertEqual([addr for addr, _, _ in sends].count(0x169), 1)
+      for addr, dat, _ in sends:
+        if addr == 0x169:
+          self.assertEqual(dat[4], 0)  # MAX_TORQUE
+          self.assertEqual(dat[6] & 0x30, 0)  # PPP_ACTIVE_CANDIDATE, LKA_ACTIVE
+          self.assertEqual(nissan_checksum(dat[:7]), dat[7])
+        elif addr == 0x239:  # no cancel or set speed press of ours, the driver's buttons pass
+          parser = CANParser("nissan_leaf_2018_generated", [("CRUISE_THROTTLE", 50)], 2)
+          parser.update([(self.t, [(addr, dat, 2)])])
+          for button, pressed in [("CANCEL_BUTTON", 0), ("RES_BUTTON", 0), ("SET_BUTTON", 0), ("NO_BUTTON_PRESSED", 1)]:
+            self.assertEqual(parser.vl["CRUISE_THROTTLE"][button], pressed, button)
 
 
 if __name__ == '__main__':

@@ -87,10 +87,11 @@ class TestNissanParkingSafety(unittest.TestCase):
     self.assertEqual(self.safety.safety_fwd_hook(0, 0x239), 2)
     self.assertEqual(self.safety.safety_fwd_hook(2, 0x2b1), 0)
     inactive = self.parking(False)
-    self.assertEqual(self.safety.safety_fwd_hook_packet(inactive), -1)
+    # the EPS latches a fault without LKAS, so the camera keeps sending it until the host is unblocked
+    self.assertEqual(self.safety.safety_fwd_hook_packet(inactive), 0)
     self.rx(inactive)
-    self.assertEqual(self.safety.safety_fwd_hook(2, 0x169), -1)
     self.assert_blocked()
+    self.assertEqual(self.safety.safety_fwd_hook_packet(self.parking(False)), 0)
 
   def test_invalid_steering_never_forwarded(self):
     self.rx(self.parking(True))
@@ -149,7 +150,7 @@ class TestNissanParkingSafety(unittest.TestCase):
         self.assert_blocked()
         self.assertEqual(self.safety.safety_fwd_hook_packet(msg), -1)
         self.rx(msg)
-        self.assertEqual(self.safety.safety_fwd_hook(2, 0x169), -1)
+        self.assertEqual(self.safety.safety_fwd_hook_packet(msg), -1)
         self.rx(self.parking(False))
         self.assert_blocked()
 
@@ -231,6 +232,7 @@ class TestNissanParkingSafety(unittest.TestCase):
     self.rx(self.parking(True))
     # a corrupted copy decides differently, which is flagged and resynchronized from A
     self.safety.safety_b.state.nissan_ppp.active = False
+    self.safety.safety_b.state.nissan_ppp.rearm = False
     self.assertEqual(self.safety.safety_fwd_hook(2, 0x169), 0)
     self.assertTrue(self.safety.safety_redundancy_fault)
     self.assertEqual(state_buffer("safety_a")[:], state_buffer("safety_b")[:])
@@ -268,6 +270,56 @@ class TestNissanParkingSafety(unittest.TestCase):
         for _ in range(gap):
           msg = self.parking(True)
         self.assertEqual(self.safety.safety_fwd_hook_packet(msg), 0 if 1 <= gap <= 3 else -1)
+
+  def lkas_source(self):
+    # one 100Hz cycle in firmware order: who sends LKAS to the EPS, the camera (stock), the host, or nobody
+    frame = self.parking(False)
+    stock = self.safety.safety_fwd_hook_packet(frame) == 0
+    self.rx(frame)
+    host = bool(self.safety.safety_tx_hook(self.msg('LKAS', 0, {'DESIRED_ANGLE': 0})))
+    return stock, host
+
+  def test_eps_always_gets_lkas(self):
+    # exactly one of the camera and the host sends LKAS: with neither, the EPS faults within 0.1s
+    STOCK, HOST = (True, False), (False, True)
+    for fault in ['parking', 'timeout', 'checksum', 'counter']:
+      with self.subTest(fault=fault):
+        self.setUp()
+        self.rx(self.parking(False))
+        for _ in range(20):
+          self.assertEqual(self.lkas_source(), HOST)
+
+        if fault == 'parking':
+          self.rx(self.parking(True))
+        elif fault == 'timeout':
+          self.t += 500000
+        elif fault == 'checksum':
+          msg = self.parking(False)
+          msg[0].data[7] ^= 1
+          self.rx(msg)
+        else:
+          for _ in range(5):
+            self.parking(False)
+          self.rx(self.parking(False))
+
+        self.lkas_source()  # a single frame may be dropped around the fault
+        for _ in range(200):
+          self.assertEqual(self.lkas_source(), STOCK)
+        # the host takes over from the camera without a gap
+        self.main(False)
+        self.assertEqual(self.lkas_source(), STOCK)
+        self.main(True)
+        for _ in range(20):
+          self.assertEqual(self.lkas_source(), HOST)
+
+  def test_unexpected_ppp_frame_not_forwarded(self):
+    # while blocked without PPP, the first PPP frame waits for rx like on any other PPP start
+    self.rx(self.parking(True))
+    self.rx(self.parking(False))
+    first = self.parking(True)
+    self.assertEqual(self.safety.safety_fwd_hook_packet(first), -1)
+    self.rx(first)
+    self.assertEqual(self.safety.safety_fwd_hook_packet(self.parking(True)), 0)
 
   def test_other_configs_unaffected(self):
     for param_sp, param in [(NissanSafetyFlagsSP.LEAF, 0),
